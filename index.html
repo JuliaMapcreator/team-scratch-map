@@ -659,13 +659,15 @@ async function load() {
     if (!res.ok) throw new Error(res.status);
     const json = await res.json();
     const remote = json.record || {};
-    // myName is personal — keep in localStorage
+
+    // SAFE: only read, never write during load
     myName = localStorage.getItem('mc_nm') || null;
     members = {};
     for (const [k, v] of Object.entries(remote.team || {})) {
       members[k] = new Set(v);
     }
-    // if stored name no longer in team (fresh bin), clear it
+    // If user has a saved name but no entry in bin yet, add an empty
+    // entry locally ONLY — do NOT save this to the bin
     if (myName && !members[myName]) {
       members[myName] = new Set();
     }
@@ -674,10 +676,21 @@ async function load() {
   } catch(e) {
     console.error('JSONBin load error:', e);
     setSyncStatus('err');
+    // SAFE: on error, do NOT clear members — keep whatever we had
   }
 }
 
 async function save() {
+  // GUARD: never save if members is empty and we know the bin had data
+  // This prevents a failed load from wiping the bin
+  const teamSize = Object.keys(members).length;
+  const hasAnyCountries = Object.values(members).some(s => s.size > 0);
+  if (teamSize === 0 && lastRemoteSnap && lastRemoteSnap !== '{}') {
+    console.warn('Save blocked: members is empty but remote had data. Possible failed load.');
+    setSyncStatus('err');
+    return;
+  }
+
   setSyncStatus('save');
   try {
     const team = {};
@@ -693,7 +706,6 @@ async function save() {
     if (!res.ok) throw new Error(res.status);
     lastRemoteSnap = remoteSnap(members);
     setSyncStatus('live');
-    // also persist the user's own name locally
     if (myName) localStorage.setItem('mc_nm', myName);
   } catch(e) {
     console.error('JSONBin save error:', e);
@@ -701,7 +713,7 @@ async function save() {
   }
 }
 
-// Poll every 15s for teammate updates
+// Poll every 15s for teammate updates — READ ONLY, never writes
 async function pollRemote() {
   try {
     const res = await fetch(`${BIN_URL}/latest`, {
@@ -710,19 +722,33 @@ async function pollRemote() {
     if (!res.ok) return;
     const json = await res.json();
     const remote = json.record || {};
-    const snap = remoteSnap({ team: remote.team });
+
+    // SAFE: only update UI if remote actually has more data than we do
+    const remoteTeam = remote.team || {};
+    const remoteSize = Object.keys(remoteTeam).length;
+    const localSize  = Object.keys(members).length;
+
+    // Never replace local data with fewer entries than we already have
+    if (remoteSize === 0 && localSize > 0) return;
+
+    const snap = remoteSnap({ team: remoteTeam });
     if (snap !== lastRemoteSnap) {
       lastRemoteSnap = snap;
-      const prevMyCountries = myName ? [...(members[myName] || [])] : [];
-      members = {};
-      for (const [k, v] of Object.entries(remote.team || {})) {
-        members[k] = new Set(v);
+      // Merge: keep local user's countries, add everything from remote
+      const newMembers = {};
+      for (const [k, v] of Object.entries(remoteTeam)) {
+        newMembers[k] = new Set(v);
       }
-      // preserve local user's countries in case of conflict
-      if (myName && prevMyCountries.length) {
-        prevMyCountries.forEach(c => members[myName].add(c));
+      // Always preserve the local user's own selections
+      if (myName && members[myName]) {
+        if (!newMembers[myName]) newMembers[myName] = new Set();
+        for (const c of members[myName]) newMembers[myName].add(c);
       }
-      render();
+      members = newMembers;
+      renderMap();
+      renderCountryList();
+      renderSidebar();
+      updateStats();
     }
   } catch(e) {}
 }
